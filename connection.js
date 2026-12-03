@@ -25,10 +25,16 @@ const COMMAND_TIMEOUT_MS = 5000;
 // The first command of a session is `Welcome.executedCommandSequence + 1`.
 const FIRST_COMMAND_SEQUENCE = 1;
 
-// The server sends a text "ping" every ~4s; the game client reconnects once it
-// has heard none for 10s, checking every second.
+// The server sends a text `ping:<seq>` every ~4s (bundle 1727 protocol; older
+// builds sent a bare "ping"); the game client answers `pong:<seq>` and
+// reconnects once it has heard none for 10s, checking every second.
 const HEARTBEAT_TIMEOUT_MS = 10000;
 const HEARTBEAT_CHECK_MS = 1000;
+
+// When the heartbeat gives up, try a graceful close first so the peer and the
+// logs see the real reason (4400 HeartbeatExpired) instead of an abnormal
+// 1006; if the closing handshake never completes (dead network), terminate.
+const HEARTBEAT_CLOSE_FALLBACK_MS = 2000;
 
 // The game client gives up on a socket that has not been welcomed in 30s.
 const HANDSHAKE_TIMEOUT_MS = 30000;
@@ -225,6 +231,16 @@ class Connection {
     this.handshakeTimer = null;
     this.lastServerPingAt = 0;
 
+    // Heartbeat health: whether the current session ever received a server
+    // ping, and how many welcomes in a row got none. A welcome with zero
+    // pings usually means the server never re-anchored the user session
+    // after a supersede/reclaim - the next connect then reclaims and the
+    // retry delay grows (see connect() / _reconnectDelay()).
+    this.receivedPingSinceWelcome = false;
+    this.silentWelcomes = 0;
+    this.closingSilent = false;
+    this.heartbeatCloseFallback = null;
+
     // Flat messages sent before Welcome, flushed after it (see sendMessage).
     this.pendingMessages = [];
 
@@ -252,10 +268,16 @@ class Connection {
     this.welcomed = false;
     this.playerId = null;
 
+    // Reclaim not just after a superseded close (4250/4300), but also when
+    // the previous session was silent (welcomed, then never pinged): the
+    // server never anchored it, and only a takeover restarts the pings.
+    const forceReclaim =
+      SUPERSEDED_CODES.has(this.lastCloseCode) ||
+      (this.reclaimSuperseded && this.silentWelcomes > 0);
     const url = buildUrl(this.host, this.version, this.room, {
       documentId: this.documentId,
       connectionAttempt: this.connectionAttempt,
-      reclaimSupersededSession: SUPERSEDED_CODES.has(this.lastCloseCode),
+      reclaimSupersededSession: forceReclaim,
     });
 
     this._emitStatus("connecting", { attempt: this.connectionAttempt });
@@ -282,6 +304,8 @@ class Connection {
     this.manualClose = true;
     this._cancelRetry();
     this.retryCount = 0;
+    this.silentWelcomes = 0;
+    this.closingSilent = false;
     this.pendingMessages = [];
     this._closeSocket(CLOSE_CODES.PlayerLeftVoluntarily, "player left voluntarily");
     this._emitStatus("disconnected", { code: CLOSE_CODES.PlayerLeftVoluntarily, manual: true });
@@ -355,6 +379,7 @@ class Connection {
     const ws = this.ws;
     this.ws = null;
     this.welcomed = false;
+    this.closingSilent = false;
     if (ws) {
       ws.removeAllListeners();
       // Closing a socket that is still connecting emits "error"; swallow it.
@@ -495,10 +520,20 @@ class Connection {
   _onRawMessage(data) {
     const raw = data.toString();
 
-    // Respond to server pings; they are also the heartbeat.
-    if (raw === "ping" || raw === '"ping"') {
+    // Respond to server pings; they are also the heartbeat. Format since the
+    // October 2026 protocol (bundle 1727, verified in RoomConnection-*.js):
+    // text `ping:<seq>` or `ping:<seq>:<rttMs>`; the game client answers
+    // `pong:<seq>`, echoing the sequence. Older builds: bare `ping`/`pong`.
+    const candidate = raw.trim().replace(/^"|"$/g, "");
+    const pingMatch = /^ping:(\d{1,9})(?::(\d{1,9}))?$/.exec(candidate);
+    if (pingMatch || candidate === "ping") {
       this.lastServerPingAt = Date.now();
-      this.send("pong");
+      // A ping proves this session is properly anchored on the server:
+      // reset the silent-welcome streak so reconnects go back to fast,
+      // non-reclaiming ones.
+      this.receivedPingSinceWelcome = true;
+      this.silentWelcomes = 0;
+      this.send(pingMatch ? `pong:${pingMatch[1]}` : "pong");
       return;
     }
 
@@ -530,12 +565,16 @@ class Connection {
 
   _onClose(code, reason) {
     this.lastCloseCode = code;
+    // Consume the heartbeat-silence flag set by _closeHeartbeatExpired():
+    // onStatus consumers can then explain the 4400/1006 to the user.
+    const silent = this.closingSilent;
+    this.closingSilent = false;
     this._stopTimers();
     this.ws?.removeAllListeners();
     this.ws = null;
     this.welcomed = false;
     this._resetCommandSession({ keepQueued: true });
-    this._emitStatus("disconnected", { code, reason });
+    this._emitStatus("disconnected", { code, reason, silent });
 
     // Queued commands wait for the reconnect; with none coming, settle them.
     const reconnecting = !this.manualClose && this.reconnect && this._scheduleReconnect(code);
@@ -554,16 +593,49 @@ class Connection {
   _startHeartbeat() {
     this._stopHeartbeat();
     this.lastServerPingAt = Date.now();
+    this.receivedPingSinceWelcome = false;
+    this.closingSilent = false;
     this.heartbeatTimer = setInterval(() => {
-      if (this.ws && Date.now() - this.lastServerPingAt > HEARTBEAT_TIMEOUT_MS) {
-        this.ws.terminate(); // emits close 1006 -> reconnect
+      if (!this.ws || Date.now() - this.lastServerPingAt <= HEARTBEAT_TIMEOUT_MS) return;
+
+      // Welcome came through but not a single server ping did: the server
+      // never anchored this session (typical after a supersede/reclaim, or
+      // while a stale session is still registered). Count it, so the next
+      // connect reclaims the session and backs off longer between tries.
+      if (!this.receivedPingSinceWelcome) {
+        this.silentWelcomes += 1;
+        this.closingSilent = true;
       }
+      this._closeHeartbeatExpired();
     }, HEARTBEAT_CHECK_MS);
+  }
+
+  /**
+   * The server's pings stopped (or never started). Close gracefully with the
+   * code the game client uses for this (4400 HeartbeatExpired) so the peer
+   * and the logs see the real reason, and terminate as a fallback in case
+   * the closing handshake never completes (dead network).
+   */
+  _closeHeartbeatExpired() {
+    const ws = this.ws;
+    if (!ws) return;
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.close(CLOSE_CODES.HeartbeatExpired, "heartbeat expired");
+      this.heartbeatCloseFallback = setTimeout(
+        () => ws.terminate(), // emits close 1006 -> reconnect
+        HEARTBEAT_CLOSE_FALLBACK_MS
+      );
+      this.heartbeatCloseFallback.unref?.();
+    } else {
+      ws.terminate(); // emits close 1006 -> reconnect
+    }
   }
 
   _stopHeartbeat() {
     if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
     this.heartbeatTimer = null;
+    if (this.heartbeatCloseFallback) clearTimeout(this.heartbeatCloseFallback);
+    this.heartbeatCloseFallback = null;
   }
 
   _startHandshakeTimeout() {
@@ -602,7 +674,11 @@ class Connection {
   _reconnectDelay(code) {
     const { supersededMs, otherMs, maxDelayMs } = this.reconnectDelays;
     const configured = Math.max(0, SUPERSEDED_CODES.has(code) ? supersededMs : otherMs);
-    const base = Math.max(configured, RETRY.minDelayMs);
+    // After silent welcomes, back off progressively (5s, 10s, 15s, ... 30s):
+    // the server needs time to notice the dead predecessor socket and
+    // release the user session. The first server ping resets the streak.
+    const silentBackoff = Math.min(5000 * this.silentWelcomes, 30000);
+    const base = Math.max(configured, RETRY.minDelayMs, silentBackoff);
     const max = Math.max(maxDelayMs, RETRY.minDelayMs);
     const backoff = Math.min(base * 2 ** Math.max(0, this.retryCount - 1), max);
     return backoff + Math.floor(Math.random() * RETRY.jitterMs);

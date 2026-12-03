@@ -156,9 +156,12 @@ function newDeviceToken() {
         .replace(/=+$/, "");
 }
 
-async function provisionGuest() {
+// The room API is version-prefixed (same base the WebSocket connect uses):
+// https://<host>/version/<version>/api/rooms/<room>/user/device-account
+// The un-prefixed /api/rooms/... path was removed and now answers 404.
+async function provisionGuest(roomVersion) {
     const res = await fetch(
-        `https://${HOST}/api/rooms/${AFK_ROOM}/user/device-account`,
+        `https://${HOST}/version/${roomVersion}/api/rooms/${AFK_ROOM}/user/device-account`,
         {
             method: "POST",
             headers: {
@@ -183,13 +186,18 @@ async function provisionGuest() {
         );
     }
 
-    const cookies = res.headers.getSetCookie
-        ? res.headers.getSetCookie()
-        : [res.headers.get("set-cookie")].filter(Boolean);
-    const jwt = cookies
-        .map((c) => /mc_jwt=([^;]+)/.exec(c)?.[1])
-        .find(Boolean);
-    if (!jwt) throw new Error("device-account returned no mc_jwt cookie");
+    // Current builds return the JWT in the body; older ones only set the
+    // mc_jwt cookie, so fall back to that.
+    let jwt = typeof data.jwt === "string" && data.jwt ? data.jwt : null;
+    if (!jwt) {
+        const cookies = res.headers.getSetCookie
+            ? res.headers.getSetCookie()
+            : [res.headers.get("set-cookie")].filter(Boolean);
+        jwt = cookies
+            .map((c) => /mc_jwt=([^;]+)/.exec(c)?.[1])
+            .find(Boolean) || null;
+    }
+    if (!jwt) throw new Error("device-account returned no mc_jwt");
 
     return {
         userId: data.databaseUser?.id || "unknown",
@@ -206,7 +214,7 @@ async function startAccount(acc) {
     acc.userId = null;
 
     try {
-        const guest = await provisionGuest();
+        const guest = await provisionGuest(version);
         acc.userId = guest.userId;
         acc.cookie = guest.cookie;
 
@@ -274,6 +282,14 @@ async function startAccount(acc) {
         );
         acc.state = "error";
         acc.stateSince = Date.now();
+        // A 404 here means the room moved to a new build: the API path carries
+        // the version, so a long-running squad has to pick the new one up
+        // instead of failing on the same stale URL forever.
+        if (/\b404\b/.test(err?.message || "")) {
+            version =
+                (await fetchVersionForRoom(AFK_ROOM).catch(() => "")) ||
+                version;
+        }
         setTimeout(() => startAccount(acc), RESPAWN_DELAY_MS).unref?.();
     }
 }
